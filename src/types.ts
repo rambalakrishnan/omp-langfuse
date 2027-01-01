@@ -131,4 +131,12 @@ export interface AgentState {
   rolesSeen: Set<string>;
   /** Run-scoped advisor totals, flushed as trace-level `advisor_*` scores at agent_end. */
   advisorTotals: { generations: number; costUsd: number; tokens: number };
+  /** Langfuse trace name for this run (also sent to OpenRouter as trace_name). */
+  traceName?: string;
+  /** Langfuse session ID propagated for this run (also sent to OpenRouter). */
+  langfuseSessionId?: string;
+  /** Request keys whose local llm-generation was suppressed in favor of OpenRouter Broadcast. */
+  suppressedOpenRouterRequests?: Set<string>;
+  /** Number of OpenRouter requests that were correlated and suppressed. */
+  suppressedOpenRouterCount?: number;
 }

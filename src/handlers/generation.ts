@@ -11,6 +11,7 @@ import {
   extractUsage,
   getCapturePolicy,
   extractModelParameters,
+  truncate,
 } from "../utils.js";
 import { resolvePrice, computeCost, warnOnceNoPrice } from "../pricing.js";
 import type { GenerationState, ObservationUpdate } from "../types.js";
@@ -21,6 +22,13 @@ import {
   readOtelRoleHint,
 } from "../role.js";
 import type { GenerationRole } from "../role.js";
+import {
+  injectOpenRouterTrace,
+  isOpenRouterEndpoint,
+  normalizeSpanId,
+  normalizeTraceId,
+  type OpenRouterTraceCorrelation,
+} from "../openrouter.js";
 
 /**
  * Self-compute generation cost from token usage × resolved price.
@@ -95,9 +103,66 @@ export function getOpenGeneration(options?: { includeAdvisor?: boolean }): Gener
   return undefined;
 }
 
-export async function startGeneration(event: Record<string, unknown>) {
-  if (state.isTracingDisabled || !state.agentState?.root) {
+function resolveRequestProvider(event: Record<string, unknown>, ctx?: any): string {
+  const ctxProvider =
+    ctx?.model && typeof ctx.model === "object" ? (ctx.model as Record<string, unknown>).provider : undefined;
+  const eventModelProvider =
+    event.model && typeof event.model === "object" ? (event.model as Record<string, unknown>).provider : undefined;
+  return String(ctxProvider ?? event.provider ?? event.providerId ?? eventModelProvider ?? state.currentProvider ?? "");
+}
+
+function resolveRequestBaseUrl(event: Record<string, unknown>, ctx?: any): string | undefined {
+  const ctxBaseUrl =
+    ctx?.model && typeof ctx.model === "object" ? (ctx.model as Record<string, unknown>).baseUrl : undefined;
+  const value = ctxBaseUrl ?? event.baseUrl;
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function buildOpenRouterCorrelation(): OpenRouterTraceCorrelation | undefined {
+  const agentState = state.agentState;
+  if (!agentState) {
+    return undefined;
+  }
+  const parent = agentState.activeTurn ?? agentState.root;
+  const traceId = normalizeTraceId(agentState.traceId ?? agentState.root?.traceId ?? parent?.traceId);
+  const parentSpanId = normalizeSpanId(parent?.id);
+  if (!traceId || !parentSpanId) {
+    return undefined;
+  }
+  const traceName = agentState.traceName ?? agentState.subagent?.traceName ?? "omp-agent";
+  const rawSessionId = agentState.langfuseSessionId || state.currentSessionId;
+  const sessionId = rawSessionId ? truncate(rawSessionId, 200) : undefined;
+  return {
+    traceId,
+    parentSpanId,
+    traceName,
+    ...(sessionId ? { sessionId } : {}),
+  };
+}
+
+function recordRoleSeen(role: GenerationRole) {
+  const agentState = state.agentState;
+  if (!agentState || agentState.rolesSeen.has(role)) {
     return;
+  }
+  agentState.rolesSeen.add(role);
+  agentState.root?.update({ metadata: { roles: [...agentState.rolesSeen] } });
+}
+
+function recordSuppressedOpenRouterRequest(key: string, role: GenerationRole) {
+  const agentState = state.agentState;
+  if (!agentState) {
+    return;
+  }
+  const keys = (agentState.suppressedOpenRouterRequests ??= new Set<string>());
+  keys.add(key);
+  agentState.suppressedOpenRouterCount = (agentState.suppressedOpenRouterCount ?? 0) + 1;
+  recordRoleSeen(role);
+}
+
+export async function startGeneration(event: Record<string, unknown>, ctx?: any): Promise<unknown> {
+  if (state.isTracingDisabled || !state.agentState?.root) {
+    return undefined;
   }
 
   try {
@@ -107,7 +172,25 @@ export async function startGeneration(event: Record<string, unknown>) {
     const role: GenerationRole = otelHint?.role ?? inferGenerationRole(payload);
     const modelParameters = extractModelParameters(payload);
     const model = String(event.model ?? event.modelId ?? extractPayloadModel(payload) ?? state.currentModel ?? "");
-    const provider = String(event.provider ?? state.currentProvider ?? "");
+    const provider = resolveRequestProvider(event, ctx);
+    const baseUrl = resolveRequestBaseUrl(event, ctx);
+    const requestUrl = typeof event.url === "string" ? event.url : undefined;
+
+    // OpenRouter Broadcast owns the generation observation for OpenRouter-routed
+    // requests. Correlate its span with this trace/turn and skip the local
+    // llm-generation observation so Langfuse never records a duplicate.
+    if (isOpenRouterEndpoint({ provider, baseUrl, url: requestUrl })) {
+      const correlation = buildOpenRouterCorrelation();
+      if (correlation) {
+        const correlatedPayload = injectOpenRouterTrace(payload, correlation);
+        if (correlatedPayload) {
+          recordSuppressedOpenRouterRequest(key, role);
+          return correlatedPayload;
+        }
+      }
+      // Missing/invalid OTel ids or a non-object payload: fall through to the
+      // local generation so the turn still has an LLM observation.
+    }
     const metadata = shapePayload({
       provider,
       requestId: key,
@@ -154,13 +237,11 @@ export async function startGeneration(event: Record<string, unknown>) {
       // later from the advisor transcript (src/handlers/advisor.ts).
       state.agentState.pendingAdvisorGenerations.push(key);
     }
-    if (!state.agentState.rolesSeen.has(role)) {
-      state.agentState.rolesSeen.add(role);
-      state.agentState.root?.update({ metadata: { roles: [...state.agentState.rolesSeen] } });
-    }
+    recordRoleSeen(role);
   } catch (e) {
     console.warn("📊 Langfuse: Failed to start generation", e);
   }
+  return undefined;
 }
 
 export function updateGenerationMetadata(event: Record<string, unknown>) {
@@ -169,6 +250,9 @@ export function updateGenerationMetadata(event: Record<string, unknown>) {
   }
 
   const key = getRequestKey(event, "");
+  if (key && state.agentState.suppressedOpenRouterRequests?.has(key)) {
+    return;
+  }
   const metadata = applyCapturePolicy({ metadata: extractResponseMetadata(event) }, getCapturePolicy()).metadata ?? {};
   if (!key) {
     const generation = getOpenGeneration();
@@ -222,6 +306,9 @@ export function recordTTFT(event: Record<string, unknown>) {
   }
 
   const key = getRequestKey(event, "");
+  if (key && state.agentState.suppressedOpenRouterRequests?.has(key)) {
+    return;
+  }
   const generation = key ? state.agentState.activeGenerations.get(key) : getOpenGeneration();
   
   if (generation && !generation.ttftRecorded && !generation.ended) {
@@ -280,7 +367,12 @@ export async function finishGenerationFromMessage(event: Record<string, unknown>
 }
 
 export async function createFallbackGenerationFromTurn(event: Record<string, unknown>, message: Record<string, unknown>) {
-  if (state.isTracingDisabled || !state.agentState?.root || state.agentState.generationOrder.length > 0) {
+  if (
+    state.isTracingDisabled ||
+    !state.agentState?.root ||
+    state.agentState.generationOrder.length > 0 ||
+    (state.agentState.suppressedOpenRouterCount ?? 0) > 0
+  ) {
     return;
   }
 

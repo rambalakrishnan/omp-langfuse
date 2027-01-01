@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   catalogRateFor,
   computeGenerationCost,
+  createFallbackGenerationFromTurn,
   finishGenerationFromMessage,
   startGeneration,
 } from "../src/handlers/generation.ts";
@@ -304,4 +305,102 @@ test("catalogRateFor exact-matches the primary and resolves everything else", ()
   assert.equal(catalogRateFor(""), undefined);
   state.resolveModelCost = undefined;
   state.currentModelCost = undefined;
+});
+
+test("OpenRouter requests inject trace correlation under the active turn and suppress the local generation", async () => {
+  clearAllSessionStates();
+  setCurrentSession("openrouter-session");
+
+  const root = new FakeObservation();
+  root.id = "00f067aa0bb902b7";
+  root.traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const turn = new FakeObservation();
+  turn.id = "00f067aa0ba902b7";
+  turn.traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const agentState = makeAgentState(root);
+  agentState.activeTurn = turn;
+  agentState.traceName = "omp-agent";
+  agentState.langfuseSessionId = "openrouter-session";
+  state.agentState = agentState;
+
+  const originalPayload = { model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] };
+  const result = await startGeneration(
+    { payload: originalPayload },
+    { model: { provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1" } },
+  );
+
+  assert.deepEqual(result, {
+    model: "openai/gpt-4o",
+    messages: [{ role: "user", content: "hi" }],
+    trace: {
+      trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+      parent_span_id: "00f067aa0ba902b7",
+      trace_name: "omp-agent",
+      session_id: "openrouter-session",
+    },
+  });
+  assert.equal("trace" in originalPayload, false);
+  assert.equal(root.children.length, 0);
+  assert.equal(turn.children.length, 0);
+  assert.equal(state.agentState?.suppressedOpenRouterCount, 1);
+});
+
+test("non-OpenRouter requests keep the local generation and are not injected", async () => {
+  clearAllSessionStates();
+  setCurrentSession("direct-session");
+
+  const root = new FakeObservation();
+  root.id = "00f067aa0bb902b7";
+  root.traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  state.agentState = makeAgentState(root);
+
+  const result = await startGeneration(
+    { payload: { model: "my-model", temperature: 0.2, tools: [{ name: "bash" }] } },
+    { model: { provider: "quicksilver", baseUrl: "https://quicksilver.example/v1" } },
+  );
+
+  assert.equal(result, undefined);
+  assert.equal(root.children.length, 1);
+  assert.equal(root.children[0]?.name, "llm-generation");
+  assert.equal(state.agentState?.suppressedOpenRouterCount ?? 0, 0);
+});
+
+test("OpenRouter requests with invalid observation ids fall back to a local generation", async () => {
+  clearAllSessionStates();
+  setCurrentSession("fallback-session");
+
+  const root = new FakeObservation();
+  state.agentState = makeAgentState(root);
+
+  const result = await startGeneration(
+    { payload: { model: "openai/gpt-4o" } },
+    { model: { provider: "openrouter" } },
+  );
+
+  assert.equal(result, undefined);
+  assert.equal(root.children.length, 1);
+  assert.equal(root.children[0]?.name, "llm-generation");
+  assert.equal(state.agentState?.suppressedOpenRouterCount ?? 0, 0);
+});
+
+test("OpenRouter suppressed requests do not trigger a turn_end fallback generation", async () => {
+  clearAllSessionStates();
+  setCurrentSession("openrouter-session");
+
+  const root = new FakeObservation();
+  root.id = "00f067aa0bb902b7";
+  root.traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  state.agentState = makeAgentState(root);
+
+  await startGeneration(
+    { payload: { model: "openai/gpt-4o" } },
+    { model: { provider: "openrouter" } },
+  );
+  await createFallbackGenerationFromTurn(
+    { message: { role: "assistant", content: "done" } },
+    { role: "assistant", content: "done" },
+  );
+
+  assert.equal(root.children.length, 0);
+  assert.equal(state.agentState?.generationOrder.length, 0);
 });

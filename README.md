@@ -37,6 +37,10 @@ unless `LANGFUSE_TRACING_ENVIRONMENT` is set — and can carry `LANGFUSE_RELEASE
 ## Why it's worth installing
 
 - **Cost OMP doesn't report.** OMP zeroes host `usage.cost` for subscription and free-tier models, so omp-langfuse never trusts it: every generation is priced from its own token counts and its own model's rate — your override first, then OMP's live catalog, then a bundled table. [How prices resolve →](docs/pricing.md)
+- **OpenRouter Broadcast traces join the same tree.** OpenRouter-routed calls forward the active
+  trace/span ids in OpenRouter's `trace` payload, so Broadcast's gateway `generation` lands under
+  the same turn span and the local duplicate is skipped. Direct/custom providers keep local
+  generations and receive no extra payload fields. [OpenRouter sync →](docs/tracing.md#openrouter-broadcast-sync)
 - **Advisor calls are told apart.** Advisor requests land as `llm-generation:advisor` with `metadata.role` and their true model, priced from that model's own rate, with `advisor_*` trace scores for per-role cost.
 - **Subagents stay attached.** `task` and eval subagent traces are named `omp-agent:<taskId>`, carry `parent_trace_id`, and share the parent run's Langfuse session — one session filter shows the whole tree.
 - **Scheduled runs keep their own environment.** Set `LANGFUSE_TRACING_ENVIRONMENT=scheduled` in a cron/systemd unit and those traces land in a separate Langfuse environment filter — same project and keys, no plugin config. [Environments →](docs/tracing.md#environments-and-releases)

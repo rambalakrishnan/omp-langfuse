@@ -7,6 +7,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **OpenRouter Broadcast sync.** OpenRouter-routed provider requests now forward
+  `trace.trace_id` and `trace.parent_span_id` (plus `trace_name` and `session_id` when available)
+  in the outbound request body so OpenRouter's Broadcast `generation` attaches beneath the active
+  OMP turn/agent span in Langfuse. The extension suppresses its local `llm-generation` observation
+  for those requests to avoid duplicate generations and turn-end fallback generations, while
+  keeping root, turn, tool, subagent, and compaction spans intact. Non-OpenRouter/direct providers
+  keep the full local generation path and never receive OpenRouter-specific payload fields; if
+  valid OTel ids are unavailable, OpenRouter requests also fall back to the local generation.
+
 ## [0.5.3] - 2026-12-10
 
 ### Fixed

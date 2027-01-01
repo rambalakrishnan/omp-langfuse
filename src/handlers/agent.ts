@@ -152,6 +152,10 @@ export async function startAgentRun(event: Record<string, unknown>, ctx: any) {
       pendingAdvisorGenerations: [],
       rolesSeen: new Set(),
       advisorTotals: { generations: 0, costUsd: 0, tokens: 0 },
+      traceName,
+      langfuseSessionId,
+      suppressedOpenRouterRequests: new Set(),
+      suppressedOpenRouterCount: 0,
     };
     if (attribution) {
       // Pre-seed the role so generation.ts appends "default" to the role story

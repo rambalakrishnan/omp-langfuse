@@ -204,7 +204,10 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on("before_provider_request", async (event: any, ctx: any) =>
     withSession(ctx, async () => {
-      await startGeneration(event);
+      // before_provider_request handlers return the replacement payload itself.
+      // OpenRouter requests get trace correlation and skip the local generation;
+      // every other provider returns undefined and keeps the default path.
+      return await startGeneration(event, ctx);
     }),
   );
 

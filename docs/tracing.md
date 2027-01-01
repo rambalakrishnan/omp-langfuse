@@ -15,6 +15,36 @@ quickstart.
 
 **Trace name** is `omp-agent` (also the name of the root agent observation).
 
+## OpenRouter Broadcast sync
+
+Requests routed through OpenRouter (`provider === "openrouter"`, or an OpenRouter endpoint URL)
+correlate OpenRouter Broadcast with this trace instead of creating a disconnected trace and a
+duplicate generation. Before dispatch, omp-langfuse injects a `trace` object into the outbound
+provider request body:
+
+```json
+{
+  "trace": {
+    "trace_id": "<32-char lowercase hex Langfuse trace id>",
+    "parent_span_id": "<16-char lowercase hex active turn/agent span id>",
+    "trace_name": "omp-agent",
+    "session_id": "<Langfuse session id>"
+  }
+}
+```
+
+OpenRouter attaches its asynchronous Broadcast `generation` observation beneath the active `turn`
+(or `omp-agent` root when no turn span is open), and omp-langfuse skips its local `llm-generation`
+observation for that request — avoiding duplicate generations. Root, turn, tool, subagent, and
+`session_compact` spans remain local. Existing keys in an outbound `trace` object are preserved,
+with the correlation keys taking precedence.
+
+Direct/custom providers (QuickSilver Pro, local endpoints, etc.) are unchanged: they emit the
+normal local `llm-generation` observation with self-computed cost, usage, and captured IO, and no
+OpenRouter-specific `trace` field is added to their request payloads. If valid OTel trace/span ids
+are unavailable for an OpenRouter request, omp-langfuse falls back to the local generation rather
+than dropping the LLM observation.
+
 ## Scores
 
 Trace-level scores, attached at `agent_end`:
