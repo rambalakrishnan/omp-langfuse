@@ -36201,7 +36201,11 @@ async function startAgentRun(event, ctx) {
       providerMetadataByRequest: /* @__PURE__ */ new Map(),
       pendingAdvisorGenerations: [],
       rolesSeen: /* @__PURE__ */ new Set(),
-      advisorTotals: { generations: 0, costUsd: 0, tokens: 0 }
+      advisorTotals: { generations: 0, costUsd: 0, tokens: 0 },
+      traceName,
+      langfuseSessionId,
+      suppressedOpenRouterRequests: /* @__PURE__ */ new Set(),
+      suppressedOpenRouterCount: 0
     };
     if (attribution) {
       state.agentState.rolesSeen.add("subagent");
@@ -36538,6 +36542,74 @@ function readOtelRoleHint(_currentSessionId) {
   };
 }
 
+// src/openrouter.ts
+var TRACE_ID_RE = /^[0-9a-f]{32}$/;
+var SPAN_ID_RE = /^[0-9a-f]{16}$/;
+function nonEmptyString(value) {
+  if (typeof value !== "string") {
+    return void 0;
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : void 0;
+}
+function normalizeTraceId(value) {
+  const raw = nonEmptyString(value);
+  if (!raw) {
+    return void 0;
+  }
+  const normalized = raw.toLowerCase();
+  return TRACE_ID_RE.test(normalized) ? normalized : void 0;
+}
+function normalizeSpanId(value) {
+  const raw = nonEmptyString(value);
+  if (!raw) {
+    return void 0;
+  }
+  const normalized = raw.toLowerCase();
+  return SPAN_ID_RE.test(normalized) ? normalized : void 0;
+}
+function hostnameOf(value) {
+  const raw = nonEmptyString(value);
+  if (!raw) {
+    return void 0;
+  }
+  try {
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return void 0;
+  }
+}
+function isOpenRouterEndpoint(options) {
+  const provider = nonEmptyString(options.provider)?.toLowerCase();
+  if (provider === "openrouter") {
+    return true;
+  }
+  for (const candidate of [options.baseUrl, options.url]) {
+    const host = hostnameOf(candidate);
+    if (host === "openrouter.ai" || host?.endsWith(".openrouter.ai")) {
+      return true;
+    }
+  }
+  return false;
+}
+function injectOpenRouterTrace(payload, correlation) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return void 0;
+  }
+  const record = payload;
+  const existing = record.trace;
+  const trace2 = existing && typeof existing === "object" && !Array.isArray(existing) ? { ...existing } : {};
+  trace2.trace_id = correlation.traceId;
+  trace2.parent_span_id = correlation.parentSpanId;
+  if (correlation.traceName) {
+    trace2.trace_name = correlation.traceName;
+  }
+  if (correlation.sessionId) {
+    trace2.session_id = correlation.sessionId;
+  }
+  return { ...record, trace: trace2 };
+}
+
 // src/handlers/generation.ts
 function computeGenerationCost(message, modelId) {
   const usage = extractUsage({ message });
@@ -36578,9 +36650,58 @@ function getOpenGeneration(options) {
   }
   return void 0;
 }
-async function startGeneration(event) {
-  if (state.isTracingDisabled || !state.agentState?.root) {
+function resolveRequestProvider(event, ctx) {
+  const ctxProvider = ctx?.model && typeof ctx.model === "object" ? ctx.model.provider : void 0;
+  const eventModelProvider = event.model && typeof event.model === "object" ? event.model.provider : void 0;
+  return String(ctxProvider ?? event.provider ?? event.providerId ?? eventModelProvider ?? state.currentProvider ?? "");
+}
+function resolveRequestBaseUrl(event, ctx) {
+  const ctxBaseUrl = ctx?.model && typeof ctx.model === "object" ? ctx.model.baseUrl : void 0;
+  const value = ctxBaseUrl ?? event.baseUrl;
+  return typeof value === "string" && value ? value : void 0;
+}
+function buildOpenRouterCorrelation() {
+  const agentState = state.agentState;
+  if (!agentState) {
+    return void 0;
+  }
+  const parent = agentState.activeTurn ?? agentState.root;
+  const traceId = normalizeTraceId(agentState.traceId ?? agentState.root?.traceId ?? parent?.traceId);
+  const parentSpanId = normalizeSpanId(parent?.id);
+  if (!traceId || !parentSpanId) {
+    return void 0;
+  }
+  const traceName = agentState.traceName ?? agentState.subagent?.traceName ?? "omp-agent";
+  const rawSessionId = agentState.langfuseSessionId || state.currentSessionId;
+  const sessionId = rawSessionId ? truncate2(rawSessionId, 200) : void 0;
+  return {
+    traceId,
+    parentSpanId,
+    traceName,
+    ...sessionId ? { sessionId } : {}
+  };
+}
+function recordRoleSeen(role) {
+  const agentState = state.agentState;
+  if (!agentState || agentState.rolesSeen.has(role)) {
     return;
+  }
+  agentState.rolesSeen.add(role);
+  agentState.root?.update({ metadata: { roles: [...agentState.rolesSeen] } });
+}
+function recordSuppressedOpenRouterRequest(key, role) {
+  const agentState = state.agentState;
+  if (!agentState) {
+    return;
+  }
+  const keys = agentState.suppressedOpenRouterRequests ??= /* @__PURE__ */ new Set();
+  keys.add(key);
+  agentState.suppressedOpenRouterCount = (agentState.suppressedOpenRouterCount ?? 0) + 1;
+  recordRoleSeen(role);
+}
+async function startGeneration(event, ctx) {
+  if (state.isTracingDisabled || !state.agentState?.root) {
+    return void 0;
   }
   try {
     const key = getRequestKey(event, `generation-${++state.agentState.generationSeq}`);
@@ -36589,7 +36710,19 @@ async function startGeneration(event) {
     const role = otelHint?.role ?? inferGenerationRole(payload);
     const modelParameters = extractModelParameters(payload);
     const model = String(event.model ?? event.modelId ?? extractPayloadModel(payload) ?? state.currentModel ?? "");
-    const provider = String(event.provider ?? state.currentProvider ?? "");
+    const provider = resolveRequestProvider(event, ctx);
+    const baseUrl = resolveRequestBaseUrl(event, ctx);
+    const requestUrl = typeof event.url === "string" ? event.url : void 0;
+    if (isOpenRouterEndpoint({ provider, baseUrl, url: requestUrl })) {
+      const correlation = buildOpenRouterCorrelation();
+      if (correlation) {
+        const correlatedPayload = injectOpenRouterTrace(payload, correlation);
+        if (correlatedPayload) {
+          recordSuppressedOpenRouterRequest(key, role);
+          return correlatedPayload;
+        }
+      }
+    }
     const metadata = shapePayload({
       provider,
       requestId: key,
@@ -36632,19 +36765,20 @@ async function startGeneration(event) {
     if (role === "advisor") {
       state.agentState.pendingAdvisorGenerations.push(key);
     }
-    if (!state.agentState.rolesSeen.has(role)) {
-      state.agentState.rolesSeen.add(role);
-      state.agentState.root?.update({ metadata: { roles: [...state.agentState.rolesSeen] } });
-    }
+    recordRoleSeen(role);
   } catch (e) {
     console.warn("\u{1F4CA} Langfuse: Failed to start generation", e);
   }
+  return void 0;
 }
 function updateGenerationMetadata(event) {
   if (state.isTracingDisabled || !state.agentState) {
     return;
   }
   const key = getRequestKey(event, "");
+  if (key && state.agentState.suppressedOpenRouterRequests?.has(key)) {
+    return;
+  }
   const metadata = applyCapturePolicy({ metadata: extractResponseMetadata(event) }, getCapturePolicy()).metadata ?? {};
   if (!key) {
     const generation2 = getOpenGeneration();
@@ -36685,6 +36819,9 @@ function recordTTFT(event) {
     return;
   }
   const key = getRequestKey(event, "");
+  if (key && state.agentState.suppressedOpenRouterRequests?.has(key)) {
+    return;
+  }
   const generation = key ? state.agentState.activeGenerations.get(key) : getOpenGeneration();
   if (generation && !generation.ttftRecorded && !generation.ended) {
     generation.ttftRecorded = true;
@@ -36734,7 +36871,7 @@ async function finishGenerationFromMessage(event) {
   }
 }
 async function createFallbackGenerationFromTurn(event, message) {
-  if (state.isTracingDisabled || !state.agentState?.root || state.agentState.generationOrder.length > 0) {
+  if (state.isTracingDisabled || !state.agentState?.root || state.agentState.generationOrder.length > 0 || (state.agentState.suppressedOpenRouterCount ?? 0) > 0) {
     return;
   }
   try {
@@ -36979,7 +37116,7 @@ async function index_default(pi) {
   pi.on(
     "before_provider_request",
     async (event, ctx) => withSession(ctx, async () => {
-      await startGeneration(event);
+      return await startGeneration(event, ctx);
     })
   );
   pi.on(
